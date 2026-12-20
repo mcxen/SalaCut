@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows_x64
+          - os: macos-latest
+            target: macos_arm64
+          - os: ubuntu-latest
+            target: linux_x64
+          - os: ubuntu-latest
+            target: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Sync version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sed -i.bak "s/^version:.*/version: ${version}/" nsgo.yaml
+          rm -f nsgo.yaml.bak
+          grep '^version:' nsgo.yaml
+
+      - name: Vet and test
+        if: matrix.target == 'linux_x64'
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build
+        shell: bash
+        run: go tool nsgo build -target ${{ matrix.target }} -installers=false
+
+      - name: Package
+        shell: bash
+        run: |
+          version="$(grep '^version:' nsgo.yaml | awk '{print $2}')"
+          dir="dist/SalaCut-${version}-${{ matrix.target }}"
+          ls -la "$dir"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            powershell -Command "Compress-Archive -Path '$dir/*' -DestinationPath 'SalaCut-${version}-${{ matrix.target }}.zip' -Force"
+          else
+            (cd "$dir" && zip -r "../../SalaCut-${version}-${{ matrix.target }}.zip" .)
+          fi
+          ls -lh "SalaCut-${version}-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SalaCut-${{ matrix.target }}
+          path: SalaCut-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -lh artifacts/
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" artifacts/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" artifacts/*.zip \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "SalaCut $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
