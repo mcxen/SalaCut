@@ -42,6 +42,20 @@ jobs:
           rm -f nsgo.yaml.bak
           grep '^version:' nsgo.yaml
 
+      # Embed pinned FFmpeg 8.1.2 (SHA-256 verified); web has no embed.
+      - name: Fetch embedded FFmpeg
+        if: matrix.target != 'web'
+        shell: bash
+        run: |
+          case "${{ matrix.target }}" in
+            windows_x64) platform=windows_amd64 ;;
+            macos_arm64) platform=darwin_arm64 ;;
+            linux_x64) platform=linux_amd64 ;;
+            *) echo "unknown target ${{ matrix.target }}"; exit 1 ;;
+          esac
+          go run ./tools/fetch-ffmpeg -platform "$platform"
+          ls -lh "assets/ffmpeg/$platform"
+
       - name: Vet and test
         if: matrix.target == 'linux_x64'
         run: |

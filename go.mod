@@ -2,7 +2,10 @@ module example.com/salacut
 
 go 1.27.5
 
-require github.com/nsgo-dev/nsgo v0.7.0
+require (
+	github.com/nsgo-dev/nsgo v0.7.0
+	github.com/ulikunitz/xz v0.5.18
+)
 
 require (
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect

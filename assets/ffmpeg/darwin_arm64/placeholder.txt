@@ -1,0 +1,3 @@
+Embedded FFmpeg binaries for darwin_arm64 are fetched at build time and not committed.
+Run: go run ./tools/fetch-ffmpeg -platform darwin_arm64
+Without them SalaCut still builds and falls back to ffmpeg/ffprobe on PATH.

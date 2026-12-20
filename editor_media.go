@@ -81,6 +81,8 @@ func (e *editor) openFile() {
 		e.sourcePath.Set(f.Path)
 		e.sourceName.Set(f.Name)
 		e.probed.Set(false)
+		e.sourceFrameRate.Set("")
+		e.sourceFPS.Set(0)
 		e.status.Set("已打开 " + f.Name + "，正在用 ffprobe 探测时长/分辨率…")
 		go func(path, name string) {
 			info, perr := ProbeMedia(path)
@@ -94,7 +96,7 @@ func (e *editor) openFile() {
 					// a probe we cannot know about the audio track.
 					e.hasAudio.Set(false)
 					if !FFprobeAvailable() {
-						e.status.Set("已打开 " + name + "，但未检测到 ffprobe，时长/分辨率暂用播放器信息；导出前请安装 ffmpeg（含 ffprobe）并加入 PATH")
+						e.status.Set("已打开 " + name + "，但未检测到 ffprobe，时长/分辨率暂用播放器信息；此构建未内嵌 FFmpeg，导出前请把 ffmpeg/ffprobe 加入 PATH")
 					} else {
 						e.status.Set("已打开 " + name + "，ffprobe 探测失败（" + perr.Error() + "），时长/分辨率暂用播放器信息，音频轨未知")
 					}
@@ -105,7 +107,11 @@ func (e *editor) openFile() {
 				if info.HasAudio {
 					audio = "含音轨"
 				}
-				e.status.Set(fmt.Sprintf("已打开 %s · %d×%d · %s · %s", name, info.Width, info.Height, fmtClock(info.Duration), audio))
+				fps := "帧率未知"
+				if info.FPS > 0 {
+					fps = formatFPS(info.FPS) + " fps"
+				}
+				e.status.Set(fmt.Sprintf("已打开 %s · %d×%d · %s · %s · %s", name, info.Width, info.Height, fmtClock(info.Duration), fps, audio))
 			})
 		}(f.Path, f.Name)
 	})
@@ -125,6 +131,10 @@ func (e *editor) applySourceInfo(info MediaInfo) {
 		e.sourceDuration.Set(info.Duration)
 	}
 	e.hasAudio.Set(info.HasAudio)
+	e.sourceVideoCodec.Set(info.VideoCodec)
+	e.sourceAudioCodec.Set(info.AudioCodec)
+	e.sourceFrameRate.Set(info.FrameRate)
+	e.sourceFPS.Set(info.FPS)
 	e.probed.Set(true)
 	dur := e.srcDur()
 	e.segments.Set([]Segment{{ID: 1, Start: 0, End: dur, Speed: 1}})
@@ -182,7 +192,7 @@ func (e *editor) startExport() {
 
 func (e *editor) runExport(output string) {
 	plan := BuildExportPlan(e.sourcePath.Get(), output, e.segments.Get(),
-		clampCrop(e.crop.Get(), e.srcW(), e.srcH()), e.mirror.Get(), e.hasAudio.Get())
+		clampCrop(e.crop.Get(), e.srcW(), e.srcH()), e.exportOptions())
 	ctx, cancel := context.WithCancel(context.Background())
 	e.exportCancel = cancel
 	e.exporting.Set(true)

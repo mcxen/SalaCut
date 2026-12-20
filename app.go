@@ -75,7 +75,21 @@ type editor struct {
 	sourceDuration *core.Signal[float64]
 	hasAudio       *core.Signal[bool]
 	probed         *core.Signal[bool]
-	videoRef       *core.Ref
+	// Probed source frame rate: rational string for ffmpeg + float for
+	// display; empty/0 when unknown.
+	sourceFrameRate *core.Signal[string]
+	sourceFPS       *core.Signal[float64]
+	// Output frame rate choice: "follow" (source rate, default) or a
+	// fixed rate "24"/"25"/"30"/"50"/"60".
+	outputFPSMode *core.Signal[string]
+	// Export performance choices: mode auto/fast/precise, encoder
+	// auto/software, preset veryfast/fast/medium.
+	exportMode       *core.Signal[string]
+	encoderChoice    *core.Signal[string]
+	presetChoice     *core.Signal[string]
+	sourceVideoCodec *core.Signal[string]
+	sourceAudioCodec *core.Signal[string]
+	videoRef         *core.Ref
 	// Export execution state.
 	exporting    *core.Signal[bool]
 	exportPct    *core.Signal[float64]
@@ -85,28 +99,36 @@ type editor struct {
 func Root(cx *core.Scope) core.Node {
 	ui.SetAdapt(cx, ui.Adapt{Touch: ui.TouchAuto, Compact: ui.CompactAuto, System: ui.SystemAuto})
 	e := &editor{
-		cx:             cx,
-		page:           core.NewSignal(cx, "trim"),
-		segments:       core.NewSignalFunc(cx, defaultSegments(), nil),
-		selected:       core.NewSignal(cx, 2),
-		playhead:       core.NewSignal(cx, 84.36),
-		playing:        core.NewSignal(cx, false),
-		zoom:           core.NewSignal(cx, 0.55),
-		invert:         core.NewSignal(cx, false),
-		ratio:          core.NewSignal(cx, "9:16"),
-		crop:           core.NewSignal(cx, CropRect{X: 1380, Y: 120, W: 1080, H: 1920}),
-		mirror:         core.NewSignal(cx, false),
-		status:         core.NewSignal(cx, ""),
-		sourcePath:     core.NewSignal(cx, ""),
-		sourceName:     core.NewSignal(cx, DefaultSourceName),
-		sourceWidth:    core.NewSignal(cx, DefaultSourceWidth),
-		sourceHeight:   core.NewSignal(cx, DefaultSourceHeight),
-		sourceDuration: core.NewSignal(cx, DefaultSourceDuration),
-		hasAudio:       core.NewSignal(cx, false),
-		probed:         core.NewSignal(cx, false),
-		videoRef:       &core.Ref{},
-		exporting:      core.NewSignal(cx, false),
-		exportPct:      core.NewSignal(cx, 0.0),
+		cx:               cx,
+		page:             core.NewSignal(cx, "trim"),
+		segments:         core.NewSignalFunc(cx, defaultSegments(), nil),
+		selected:         core.NewSignal(cx, 2),
+		playhead:         core.NewSignal(cx, 84.36),
+		playing:          core.NewSignal(cx, false),
+		zoom:             core.NewSignal(cx, 0.55),
+		invert:           core.NewSignal(cx, false),
+		ratio:            core.NewSignal(cx, "9:16"),
+		crop:             core.NewSignal(cx, CropRect{X: 1380, Y: 120, W: 1080, H: 1920}),
+		mirror:           core.NewSignal(cx, false),
+		status:           core.NewSignal(cx, ""),
+		sourcePath:       core.NewSignal(cx, ""),
+		sourceName:       core.NewSignal(cx, DefaultSourceName),
+		sourceWidth:      core.NewSignal(cx, DefaultSourceWidth),
+		sourceHeight:     core.NewSignal(cx, DefaultSourceHeight),
+		sourceDuration:   core.NewSignal(cx, DefaultSourceDuration),
+		hasAudio:         core.NewSignal(cx, false),
+		probed:           core.NewSignal(cx, false),
+		sourceFrameRate:  core.NewSignal(cx, ""),
+		sourceFPS:        core.NewSignal(cx, 0.0),
+		outputFPSMode:    core.NewSignal(cx, "follow"),
+		exportMode:       core.NewSignal(cx, "auto"),
+		encoderChoice:    core.NewSignal(cx, "auto"),
+		presetChoice:     core.NewSignal(cx, "veryfast"),
+		sourceVideoCodec: core.NewSignal(cx, ""),
+		sourceAudioCodec: core.NewSignal(cx, ""),
+		videoRef:         &core.Ref{},
+		exporting:        core.NewSignal(cx, false),
+		exportPct:        core.NewSignal(cx, 0.0),
 	}
 	return core.View{
 		Style: core.Style{FlexGrow: 1, Background: core.RGBA(0xf5f5f7, 0.82), Color: ink},
@@ -510,13 +532,103 @@ func (e *editor) sidePanel() core.Node {
 				case "straighten":
 					return e.simplePanel("自动转正", "检测画面水平线并自动旋转。当前片段旋转方向可在剪辑页手动调整；自动检测尚未接入。")
 				case "options":
-					return e.simplePanel("选项", "输出配置、快捷键与偏好设置。导出参数见底栏「输出配置」。")
+					return e.optionsPanel()
 				default:
 					return e.trimPanel()
 				}
 			}),
 		},
 	}
+}
+
+// exportOptions resolves the current UI state into export settings.
+// "follow" locks the output to the probed source frame rate (empty when
+// unknown, which keeps the old unlocked behaviour); a fixed choice locks
+// to that rate regardless of the source.
+func (e *editor) exportOptions() ExportOptions {
+	opts := ExportOptions{
+		Mirror: e.mirror.Get(), HasAudio: e.hasAudio.Get(),
+		SourceWidth: e.srcW(), SourceHeight: e.srcH(),
+		VideoCodec: e.sourceVideoCodec.Get(), AudioCodec: e.sourceAudioCodec.Get(),
+		Mode: e.exportMode.Get(), Preset: e.presetChoice.Get(),
+		Encoder: ResolveEncoder(e.encoderChoice.Get()),
+	}
+	if mode := e.outputFPSMode.Get(); mode == "follow" {
+		opts.FPS = e.sourceFrameRate.Get()
+		opts.FollowSourceFPS = true
+	} else {
+		opts.FPS = mode
+	}
+	return opts
+}
+
+// sourceFPSText describes the probed source frame rate for the UI.
+func (e *editor) sourceFPSText() string {
+	if !e.hasSource() {
+		return "未打开视频"
+	}
+	if e.sourceFPS.Get() <= 0 {
+		return "未知（ffprobe 未探到）"
+	}
+	s := formatFPS(e.sourceFPS.Get()) + " fps"
+	if r := e.sourceFrameRate.Get(); r != "" && !strings.HasSuffix(r, "/1") {
+		s += "（" + r + "）"
+	}
+	return s
+}
+
+func (e *editor) optionsPanel() core.Node {
+	return core.View{Style: core.Style{Gap: 10}, Children: []core.Node{
+		bold("选项", 14),
+		e.settingRow("源帧率", txtFunc(e.sourceFPSText, 12, muted)),
+		e.settingRow("输出帧率", ui.Select[string]{
+			Options: []ui.Option[string]{
+				{Value: "follow", Label: "追随源帧率"},
+				{Value: "24", Label: "24 fps"},
+				{Value: "25", Label: "25 fps"},
+				{Value: "30", Label: "30 fps"},
+				{Value: "50", Label: "50 fps"},
+				{Value: "60", Label: "60 fps"},
+			},
+			Value: e.outputFPSMode.Get, OnChange: e.outputFPSMode.Set,
+			Label: "输出帧率", Style: core.Style{Width: core.Pt(140)},
+		}),
+		txt("默认追随源帧率：片段变速只改变时长，不改变输出帧率。源帧率未知时不锁定。选固定值则所有片段统一转换为该帧率。", 11, muted),
+		e.settingRow("导出模式", ui.Select[string]{
+			Options: []ui.Option[string]{
+				{Value: "auto", Label: "自动（无损优先）"},
+				{Value: "fast", Label: "快速无损"},
+				{Value: "precise", Label: "精确重编码"},
+			},
+			Value: e.exportMode.Get, OnChange: e.exportMode.Set,
+			Label: "导出模式", Style: core.Style{Width: core.Pt(140)},
+		}),
+		txt("纯剪切（无裁剪/旋转/变速/淡入淡出）自动走无损直拷，不重新编码、快很多，但起点对齐到关键帧（可能提前数秒）；精确重编码逐帧准确。", 11, muted),
+		e.settingRow("编码器", ui.Select[string]{
+			Options: []ui.Option[string]{
+				{Value: "auto", Label: "自动（硬件优先）"},
+				{Value: "software", Label: "软件 x264"},
+			},
+			Value: e.encoderChoice.Get, OnChange: e.encoderChoice.Set,
+			Label: "编码器", Style: core.Style{Width: core.Pt(140)},
+		}),
+		e.settingRow("速度/质量", ui.Select[string]{
+			Options: []ui.Option[string]{
+				{Value: "veryfast", Label: "速度优先"},
+				{Value: "fast", Label: "均衡"},
+				{Value: "medium", Label: "质量优先"},
+			},
+			Value: e.presetChoice.Get, OnChange: e.presetChoice.Set,
+			Label: "速度/质量", Style: core.Style{Width: core.Pt(140)},
+		}),
+		txtFunc(func() string {
+			if EmbeddedFFmpegAvailable() {
+				return "FFmpeg " + EmbeddedFFmpegVersion + " 已内嵌（自包含，无需另装），首次导出时解压到缓存目录。"
+			}
+			return "此构建未内嵌 FFmpeg，导出使用 PATH 中的 ffmpeg/ffprobe。"
+		}, 11, muted),
+		txt("导出参数见底栏「输出配置」。", 11, muted),
+	}}
 }
 
 func (e *editor) simplePanel(title, body string) core.Node {
@@ -759,7 +871,7 @@ func (e *editor) bottomBar() core.Node {
 					output = e.defaultOutputPath()
 				}
 				plan := BuildExportPlan(input, output, e.segments.Get(),
-					clampCrop(e.crop.Get(), e.srcW(), e.srcH()), e.mirror.Get(), e.hasAudio.Get())
+					clampCrop(e.crop.Get(), e.srcW(), e.srcH()), e.exportOptions())
 				e.status.Set("ffmpeg " + strings.Join(plan.Args, " "))
 			}},
 			core.Dynamic(func(*core.Scope) core.Node {

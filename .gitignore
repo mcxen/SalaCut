@@ -1,2 +1,5 @@
 .nsgo/
 dist/
+# Embedded FFmpeg binaries are fetched at build time, never committed.
+assets/ffmpeg/*/*.gz
+assets/ffmpeg/*/LICENSE.txt

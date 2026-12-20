@@ -4,21 +4,32 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// ExportPlan is one ffmpeg invocation: a trim/crop/rotate/speed/fade
-// filtergraph per segment (video, plus audio when the source has a track),
-// joined with concat.
+// ExportPlan is an export job: one or more ffmpeg steps (see
+// export_plan.go), a human summary, and an optional fallback plan used
+// when stream copy or a hardware encoder fails at runtime.
 type ExportPlan struct {
+	// Args is the first step's arguments, for display ("输出配置").
 	Args    []string
+	Steps   []ExportStep
 	Summary string
-	// OutputDuration is the expected output length in seconds, used to turn
-	// ffmpeg progress timestamps into a fraction.
+	// OutputDuration is the expected output length in seconds.
 	OutputDuration float64
+	// Mode is "copy" (stream copy) or "encode".
+	Mode string
+	// Encoder is the resolved video encoder ("libx264", "h264_nvenc", ...).
+	Encoder string
+	// ConcatSegments > 0 means Steps end with a concat-demuxer step
+	// whose list file RunExport must write into the temp dir.
+	ConcatSegments int
+	Fallback       *ExportPlan
 }
 
 // atempoChain decomposes a speed factor into atempo stages. A single atempo
@@ -52,96 +63,42 @@ func evenCrop(c CropRect) CropRect {
 	return c
 }
 
-// BuildExportPlan turns the UI state into ffmpeg arguments. hasAudio comes
-// from ffprobe on the source; without an audio track the concat is v=1:a=0.
-func BuildExportPlan(input, output string, segs []Segment, crop CropRect, mirror, hasAudio bool) ExportPlan {
-	crop = evenCrop(crop)
-	var filters []string
-	var labels []string
-	for i, s := range segs {
-		chain := []string{
-			fmt.Sprintf("trim=start=%.3f:end=%.3f", s.Start, s.End),
-			"setpts=PTS-STARTPTS",
-		}
-		if crop.W > 0 && crop.H > 0 {
-			chain = append(chain, fmt.Sprintf("crop=%d:%d:%d:%d", crop.W, crop.H, crop.X, crop.Y))
-		}
-		switch s.Rotation {
-		case 90:
-			chain = append(chain, "transpose=1")
-		case 180:
-			chain = append(chain, "hflip", "vflip")
-		case 270:
-			chain = append(chain, "transpose=2")
-		}
-		if mirror {
-			chain = append(chain, "hflip")
-		}
-		if s.Speed > 0 && s.Speed != 1 {
-			chain = append(chain, fmt.Sprintf("setpts=PTS/%.3f", s.Speed))
-		}
-		if s.FadeIn > 0 {
-			chain = append(chain, fmt.Sprintf("fade=t=in:st=0:d=%.3f", s.FadeIn))
-		}
-		if s.FadeOut > 0 {
-			st := maxF(0, s.OutputDuration()-s.FadeOut)
-			chain = append(chain, fmt.Sprintf("fade=t=out:st=%.3f:d=%.3f", st, s.FadeOut))
-		}
-		vlabel := fmt.Sprintf("v%d", i)
-		filters = append(filters, fmt.Sprintf("[0:v]%s[%s]", strings.Join(chain, ","), vlabel))
-		labels = append(labels, "["+vlabel+"]")
-
-		if hasAudio {
-			achain := []string{
-				fmt.Sprintf("atrim=start=%.3f:end=%.3f", s.Start, s.End),
-				"asetpts=PTS-STARTPTS",
-			}
-			if s.Speed > 0 && s.Speed != 1 {
-				achain = append(achain, atempoChain(s.Speed)...)
-			}
-			if s.FadeIn > 0 {
-				achain = append(achain, fmt.Sprintf("afade=t=in:st=0:d=%.3f", s.FadeIn))
-			}
-			if s.FadeOut > 0 {
-				st := maxF(0, s.OutputDuration()-s.FadeOut)
-				achain = append(achain, fmt.Sprintf("afade=t=out:st=%.3f:d=%.3f", st, s.FadeOut))
-			}
-			alabel := fmt.Sprintf("a%d", i)
-			filters = append(filters, fmt.Sprintf("[0:a]%s[%s]", strings.Join(achain, ","), alabel))
-			labels = append(labels, "["+alabel+"]")
-		}
-	}
-	audio := 0
-	if hasAudio {
-		audio = 1
-	}
-	filters = append(filters, fmt.Sprintf("%sconcat=n=%d:v=1:a=%d[outv]%s",
-		strings.Join(labels, ""), len(segs), audio, map[bool]string{true: "[outa]", false: ""}[hasAudio]))
-	args := []string{"-y", "-i", input, "-filter_complex", strings.Join(filters, ";"),
-		"-map", "[outv]"}
-	if hasAudio {
-		args = append(args, "-map", "[outa]")
-	}
-	args = append(args, "-c:v", "libx264", "-pix_fmt", "yuv420p")
-	if hasAudio {
-		args = append(args, "-c:a", "aac", "-b:a", "192k")
-	}
-	args = append(args, output)
-	return ExportPlan{
-		Args:           args,
-		Summary:        fmt.Sprintf("%d 个片段 · 总输出时长 %s", len(segs), fmtClock(totalOutput(segs))),
-		OutputDuration: totalOutput(segs),
-	}
+// ExportOptions carries the non-segment export settings.
+type ExportOptions struct {
+	Mirror   bool
+	HasAudio bool // from ffprobe; without an audio track concat is v=1:a=0
+	// FPS locks every segment's output frame rate, as an ffmpeg rational
+	// ("30000/1001") or plain number ("30"). Empty means no fps filter:
+	// the source rate is unknown and the old behaviour is kept.
+	FPS string
+	// FollowSourceFPS marks FPS as the probed source rate (vs a fixed
+	// rate picked in options), for the summary line.
+	FollowSourceFPS bool
+	// Source dimensions/codecs from ffprobe, for stream-copy eligibility.
+	SourceWidth  int
+	SourceHeight int
+	VideoCodec   string
+	AudioCodec   string
+	// Mode: ""/"auto" (stream copy when eligible), "fast" (prefer
+	// stream copy, explain when not), "precise" (always re-encode,
+	// frame-exact starts).
+	Mode string
+	// Encoder is the resolved video encoder; ""/"auto" means libx264
+	// here — hardware probing happens before planning (encoder.go).
+	Encoder string
+	// Preset is the x264 speed/quality preset ("veryfast" default,
+	// "fast", "medium").
+	Preset string
 }
 
-// FFmpegAvailable reports whether ffmpeg is on PATH.
-func FFmpegAvailable() bool {
-	_, err := exec.LookPath("ffmpeg")
-	return err == nil
-}
+// FFmpegAvailable reports whether ffmpeg is usable: embedded in this
+// build, or found on PATH.
+func FFmpegAvailable() bool { return toolAvailable("ffmpeg") }
 
-// FFmpegMissingHint is the status-line guidance when ffmpeg is absent.
-const FFmpegMissingHint = "未检测到 ffmpeg，无法导出。Windows 上请安装 ffmpeg（winget install Gyan.FFmpeg，或从 ffmpeg.org 下载）并把 ffmpeg.exe 所在目录加入 PATH，然后重启 SalaCut"
+// FFmpegMissingHint is the status-line guidance when no ffmpeg is usable.
+// Release builds embed FFmpeg, so this only shows in dev/web builds
+// without one on PATH.
+const FFmpegMissingHint = "未检测到 ffmpeg，无法导出。此构建未内嵌 FFmpeg，请把 ffmpeg/ffprobe 加入 PATH，或用 go run ./tools/fetch-ffmpeg 拉取内嵌版后重新构建"
 
 // tailBuffer keeps the last bytes written, for error summaries.
 type tailBuffer struct {
@@ -176,17 +133,146 @@ func (b *tailBuffer) lastLines(n int) string {
 	return strings.Join(kept, " | ")
 }
 
-// RunExport runs the plan's ffmpeg invocation, reporting progress as a
-// 0–1 fraction via onProgress (may be nil; called from this goroutine).
-// Cancelling ctx kills ffmpeg; the returned error then wraps ctx.Err().
+// RunExport executes the plan's steps, reporting aggregate progress as
+// a 0-1 fraction (weighted by segment output duration). Parallel steps
+// run with bounded concurrency; cancelling ctx kills every running
+// ffmpeg. On failure of a stream-copy or hardware-encode plan, the
+// fallback plan (precise / libx264) runs once instead.
 func RunExport(ctx context.Context, plan ExportPlan, onProgress func(frac float64)) error {
-	ffmpeg, err := exec.LookPath("ffmpeg")
-	if err != nil {
-		return fmt.Errorf("%s", FFmpegMissingHint)
+	err := runPlan(ctx, plan, onProgress)
+	if err != nil && plan.Fallback != nil && ctx.Err() == nil {
+		if fbErr := runPlan(ctx, *plan.Fallback, onProgress); fbErr == nil {
+			return nil
+		} else {
+			return fbErr
+		}
 	}
-	// -progress pipe:1 makes ffmpeg print key=value progress blocks on
-	// stdout; -nostats keeps stderr to real messages for the error tail.
-	args := append([]string{"-nostats", "-progress", "pipe:1"}, plan.Args...)
+	return err
+}
+
+func runPlan(ctx context.Context, plan ExportPlan, onProgress func(frac float64)) error {
+	ffmpeg, err := FFmpegPath()
+	if err != nil {
+		return err
+	}
+	steps := plan.Steps
+	if len(steps) == 0 && len(plan.Args) > 0 {
+		steps = []ExportStep{{Args: plan.Args, Weight: plan.OutputDuration}}
+	}
+	tmpDir, err := os.MkdirTemp("", "salacut-export-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	if plan.ConcatSegments > 0 {
+		var list strings.Builder
+		for i := 0; i < plan.ConcatSegments; i++ {
+			fmt.Fprintf(&list, "file '%s'\n", filepath.Join(tmpDir, fmt.Sprintf("seg%d.mp4", i)))
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "concat.txt"), []byte(list.String()), 0o644); err != nil {
+			return err
+		}
+	}
+
+	totalWeight := 0.0
+	for _, st := range steps {
+		totalWeight += st.Weight
+	}
+	if totalWeight <= 0 {
+		totalWeight = 1
+	}
+	var mu sync.Mutex
+	doneWeight := 0.0
+	stepFrac := make([]float64, len(steps))
+	report := func() {
+		if onProgress == nil {
+			return
+		}
+		mu.Lock()
+		frac := doneWeight / totalWeight
+		mu.Unlock()
+		if frac > 1 {
+			frac = 1
+		}
+		onProgress(frac)
+	}
+
+	// Parallel segment steps first (bounded), then sequential steps
+	// (the concat). Encode jobs are capped lower: each x264 already
+	// uses multiple threads.
+	parallelLimit := 4
+	if plan.Mode == "encode" {
+		parallelLimit = 2
+	}
+	sem := make(chan struct{}, parallelLimit)
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(steps))
+	runStep := func(idx int, st ExportStep) {
+		defer wg.Done()
+		if st.Parallel {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+		}
+		err := runFFmpegStep(ctx, ffmpeg, st, tmpDir, func(frac float64) {
+			mu.Lock()
+			delta := (frac - stepFrac[idx]) * st.Weight
+			if delta > 0 {
+				stepFrac[idx] = frac
+				doneWeight += delta
+			}
+			mu.Unlock()
+			report()
+		})
+		if err != nil {
+			errCh <- err
+			return
+		}
+		mu.Lock()
+		if stepFrac[idx] < 1 {
+			doneWeight += (1 - stepFrac[idx]) * st.Weight
+			stepFrac[idx] = 1
+		}
+		mu.Unlock()
+		report()
+	}
+	for i, st := range steps {
+		if st.Parallel {
+			wg.Add(1)
+			go runStep(i, st)
+		}
+	}
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		return err
+	default:
+	}
+	for i, st := range steps {
+		if st.Parallel {
+			continue
+		}
+		wg.Add(1)
+		runStep(i, st)
+		wg.Wait()
+		select {
+		case err := <-errCh:
+			return err
+		default:
+		}
+	}
+	if onProgress != nil {
+		onProgress(1)
+	}
+	return nil
+}
+
+// runFFmpegStep runs one ffmpeg invocation with progress parsing.
+func runFFmpegStep(ctx context.Context, ffmpeg string, step ExportStep, tmpDir string, onFrac func(float64)) error {
+	args := make([]string, 0, len(step.Args)+2)
+	args = append(args, "-nostats", "-progress", "pipe:1")
+	for _, a := range step.Args {
+		args = append(args, strings.ReplaceAll(a, "{{TMP}}", tmpDir))
+	}
 	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	hideConsole(cmd)
 	stdout, err := cmd.StdoutPipe()
@@ -201,23 +287,21 @@ func RunExport(ctx context.Context, plan ExportPlan, onProgress func(frac float6
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
 		line := scanner.Text()
-		// out_time_us / out_time_ms are both microseconds in ffmpeg's
-		// progress output (the _ms name is a long-standing misnomer).
 		for _, key := range []string{"out_time_us=", "out_time_ms="} {
-			if strings.HasPrefix(line, key) && plan.OutputDuration > 0 && onProgress != nil {
+			if strings.HasPrefix(line, key) && step.Weight > 0 {
 				if us, err := strconv.ParseFloat(strings.TrimPrefix(line, key), 64); err == nil {
-					frac := us / 1e6 / plan.OutputDuration
+					frac := us / 1e6 / step.Weight
 					if frac > 1 {
 						frac = 1
 					}
 					if frac >= 0 {
-						onProgress(frac)
+						onFrac(frac)
 					}
 				}
 			}
 		}
-		if line == "progress=end" && onProgress != nil {
-			onProgress(1)
+		if line == "progress=end" {
+			onFrac(1)
 		}
 	}
 	if err := cmd.Wait(); err != nil {
